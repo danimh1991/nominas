@@ -220,7 +220,7 @@ def sql_text(value: str | None) -> str:
     return "NULL" if value is None else "'" + value.replace("'", "''") + "'"
 
 def write_sql(slips: list[Slip], output: Path) -> None:
-    rows = ["PRAGMA foreign_keys=ON;", "BEGIN TRANSACTION;"]
+    rows = ["PRAGMA foreign_keys=ON;"]
     for slip in slips:
         columns = ["source_key","source_filename","year","month","period_label","company_code","document_type","gross_cents","net_cents","irpf_cents","employee_ss_cents","employer_ss_cents","cash_earnings_cents","in_kind_cents","taxable_base_cents","ss_base_cents","total_deductions_cents","confidence","review_status","notes"]
         values = [sql_text(slip.source_key),sql_text(slip.source_filename),str(slip.year),"NULL" if slip.month is None else str(slip.month),sql_text(slip.period_label),sql_text(slip.company_code),sql_text(slip.document_type),str(slip.gross_cents),str(slip.net_cents),str(slip.irpf_cents),str(slip.employee_ss_cents),str(slip.employer_ss_cents),str(slip.cash_earnings_cents),str(slip.in_kind_cents),str(slip.taxable_base_cents),str(slip.ss_base_cents),str(slip.total_deductions_cents),str(slip.confidence),sql_text(slip.review_status),sql_text(slip.notes)]
@@ -229,7 +229,6 @@ def write_sql(slips: list[Slip], output: Path) -> None:
         rows.append(f"DELETE FROM nominas_line_items WHERE payslip_id=(SELECT id FROM nominas_payslips WHERE source_key={sql_text(slip.source_key)});")
         for item in slip.items:
             rows.append("INSERT OR IGNORE INTO nominas_line_items (payslip_id,raw_label,normalized_category,item_type,amount_cents,in_kind_category) VALUES ((SELECT id FROM nominas_payslips WHERE source_key={}),{},{},{},{},{});".format(sql_text(slip.source_key),sql_text(item.label),sql_text(item.category),sql_text(item.item_type),item.cents,sql_text(item.in_kind)))
-    rows += ["COMMIT;"]
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(rows), encoding="utf-8")
 
