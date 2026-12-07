@@ -66,12 +66,72 @@ function Donut({ entries, center }: { entries: { label: string; value: number; c
   return <div className="donut-block"><div className="donut" style={{ background: `conic-gradient(${stops})` }}><div><strong>{center}</strong><span>del bruto</span></div></div><div className="legend">{entries.map((item) => <div key={item.label}><i style={{ background: item.color }} /><span>{item.label}</span><b>{money(item.value)}</b></div>)}</div></div>;
 }
 
-function LineChart({ slips, field = "net_cents" }: { slips: Slip[]; field?: keyof Slip }) {
+const comparableGross = (slip: Slip) => slip.net_cents + slip.irpf_cents + slip.employee_ss_cents;
+const chartSeries = [
+  { field: "gross", label: "Bruto", color: "#071a27", value: comparableGross },
+  { field: "net", label: "Neto", color: "#19ad8a", value: (slip: Slip) => slip.net_cents },
+  { field: "irpf", label: "IRPF", color: "#ed963c", value: (slip: Slip) => slip.irpf_cents },
+  { field: "ss", label: "Seguridad Social", color: "#6384ff", value: (slip: Slip) => slip.employee_ss_cents },
+  { field: "kind", label: "Especie", color: "#a85de0", value: (slip: Slip) => slip.in_kind_cents },
+];
+
+function MultiLineChart({ slips }: { slips: Slip[] }) {
+  const [visible, setVisible] = useState(() => new Set(["gross", "net", "irpf", "ss"]));
   const points = slips.filter((s) => s.month).sort((a, b) => a.year - b.year || Number(a.month) - Number(b.month));
   if (points.length < 2) return <div className="empty-chart">No hay suficientes meses para trazar una evolución.</div>;
-  const values = points.map((s) => Number(s[field]) || 0); const min = Math.min(...values); const max = Math.max(...values); const range = max - min || 1;
-  const coords = values.map((value, index) => `${24 + index * 552 / (values.length - 1)},${164 - (value - min) * 132 / range}`).join(" ");
-  return <div className="line-wrap"><svg viewBox="0 0 600 190" role="img" aria-label="Evolución mensual"><defs><linearGradient id="fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#2cd3a8" stopOpacity=".32"/><stop offset="1" stopColor="#2cd3a8" stopOpacity="0"/></linearGradient></defs><line x1="24" y1="164" x2="576" y2="164" className="axis"/><polygon points={`24,164 ${coords} 576,164`} fill="url(#fill)"/><polyline points={coords} className="trend"/>{values.map((value, index) => <circle key={index} cx={24 + index * 552 / (values.length - 1)} cy={164 - (value - min) * 132 / range} r="4"/> )}</svg><div className="chart-caption"><span>{points[0].period_label} {points[0].year}</span><strong>{money(values.at(-1))}</strong><span>{points.at(-1)?.period_label} {points.at(-1)?.year}</span></div></div>;
+  const active = chartSeries.filter((series) => visible.has(series.field));
+  const max = Math.max(1, ...active.flatMap((series) => points.map(series.value)));
+  const x = (index: number) => 38 + index * 530 / (points.length - 1);
+  const y = (value: number) => 166 - value * 136 / max;
+  const toggle = (field: string) => setVisible((current) => {
+    const next = new Set(current); if (next.has(field)) next.delete(field); else next.add(field); return next;
+  });
+  return <div className="multi-chart">
+    <div className="series-controls">{chartSeries.map((series) => <button key={series.field} className={visible.has(series.field) ? "active" : ""} onClick={() => toggle(series.field)} aria-pressed={visible.has(series.field)}><i style={{ background: series.color }}/>{series.label}</button>)}</div>
+    {active.length ? <svg viewBox="0 0 600 205" role="img" aria-label="Comparativa mensual configurable">
+      {[0, .5, 1].map((tick) => <g key={tick}><line x1="38" y1={y(max * tick)} x2="568" y2={y(max * tick)} className="grid-line"/><text x="34" y={y(max * tick) + 4} textAnchor="end">{Math.round(max * tick / 100)} €</text></g>)}
+      {active.map((series) => {
+        const values = points.map(series.value);
+        const coords = values.map((value, index) => `${x(index)},${y(value)}`).join(" ");
+        return <g key={series.field} className="chart-series"><polyline points={coords} style={{ stroke: series.color }}/>{values.map((value, index) => <circle key={points[index].id} cx={x(index)} cy={y(value)} r="3.5" style={{ fill: series.color }}><title>{points[index].period_label} {points[index].year} · {series.label}: {money(value)}</title></circle>)}</g>;
+      })}
+    </svg> : <div className="empty-chart">Activa al menos una serie para comparar.</div>}
+    <div className="chart-caption"><span>{points[0].period_label} {points[0].year}</span><span>{points.at(-1)?.period_label} {points.at(-1)?.year}</span></div>
+  </div>;
+}
+
+function PayrollSnapshot({ slip }: { slip: Slip }) {
+  const cashGross = comparableGross(slip);
+  const irpfRate = cashGross ? slip.irpf_cents / cashGross : 0;
+  const ssRate = cashGross ? slip.employee_ss_cents / cashGross : 0;
+  const netRate = cashGross ? slip.net_cents / cashGross : 0;
+  return <article className="panel payroll-reading"><div className="panel-title"><div><span>Lectura de la nómina</span><h3>Cómo se forma el resultado</h3></div></div><div className="reading-grid">
+    <div><span>Bruto comparable</span><strong>{money(cashGross)}</strong><small>Neto + IRPF + Seguridad Social</small></div>
+    <div><span>IRPF + Seguridad Social</span><strong>{money(slip.irpf_cents + slip.employee_ss_cents)}</strong><small>Deducciones que explican el neto</small></div>
+    <div><span>Tipo IRPF aplicado</span><strong>{pct.format(irpfRate)}</strong><small>{money(slip.irpf_cents)} retenidos</small></div>
+    <div><span>Tipo de cotización</span><strong>{pct.format(ssRate)}</strong><small>{money(slip.employee_ss_cents)} a cargo del trabajador</small></div>
+    <div><span>Neto sobre bruto</span><strong>{pct.format(netRate)}</strong><small>Importe que llega a cuenta</small></div>
+    <div><span>Coste para la empresa</span><strong>{money(slip.gross_cents + slip.employer_ss_cents)}</strong><small>Bruto más Seguridad Social empresarial</small></div>
+  </div></article>;
+}
+
+function IrpfRateChart({ slips }: { slips: Slip[] }) {
+  const points = slips.filter((slip) => slip.month && comparableGross(slip) > 0).sort((a, b) => Number(a.month) - Number(b.month));
+  if (points.length < 2) return null;
+  const gross = points.reduce((sum, slip) => sum + comparableGross(slip), 0);
+  const irpf = points.reduce((sum, slip) => sum + slip.irpf_cents, 0);
+  const ss = points.reduce((sum, slip) => sum + slip.employee_ss_cents, 0);
+  const weightedRate = gross ? irpf / gross : 0;
+  const afterSsRate = gross > ss ? irpf / (gross - ss) : 0;
+  const rates = points.map((slip) => slip.irpf_cents / comparableGross(slip));
+  const max = Math.max(.01, ...rates, afterSsRate) * 1.12;
+  const x = (index: number) => 38 + index * 530 / (points.length - 1);
+  const y = (value: number) => 166 - value * 132 / max;
+  const coords = rates.map((value, index) => `${x(index)},${y(value)}`).join(" ");
+  return <section className="panel irpf-evolution"><div className="panel-title"><div><span>Fiscalidad del año</span><h3>Evolución del tipo de IRPF aplicado</h3></div><div className="rate-summary"><span>Media aplicada <b>{pct.format(weightedRate)}</b></span><span>Referencia tras SS <b>{pct.format(afterSsRate)}</b></span></div></div>
+    <svg viewBox="0 0 600 200" role="img" aria-label="Evolución mensual del porcentaje de IRPF"><line x1="38" y1={y(afterSsRate)} x2="568" y2={y(afterSsRate)} className="average-line"/><text x="565" y={y(afterSsRate) - 7} textAnchor="end">media tras SS {pct.format(afterSsRate)}</text><polyline points={coords} className="irpf-trend"/>{rates.map((rate, index) => <circle key={points[index].id} cx={x(index)} cy={y(rate)} r="4"><title>{points[index].period_label}: {pct.format(rate)}</title></circle>)}</svg>
+    <div className="chart-caption"><span>{months[(points[0].month || 1) - 1]} · {pct.format(rates[0])}</span><span>{months[(points.at(-1)?.month || 1) - 1]} · {pct.format(rates.at(-1) || 0)}</span></div><p className="chart-note">La referencia anual estima el IRPF sobre el bruto después de descontar la Seguridad Social del trabajador; es orientativa y no sustituye un cálculo fiscal personal.</p>
+  </section>;
 }
 
 const benefitLabels: Record<string, string> = { food: "Comida", car: "Coche", insurance: "Seguros", pension: "Pensiones", other: "Otros" };
@@ -94,16 +154,17 @@ function BenefitBreakdown({ items, total }: { items: Item[]; total: number }) {
   </section>;
 }
 
-function Summary({ slips, items, companies, title, subtitle }: { slips: Slip[]; items: Item[]; companies: Company[]; title: string; subtitle: string }) {
-  const totals = slips.reduce((a, s) => ({ gross: a.gross + s.gross_cents, net: a.net + s.net_cents, irpf: a.irpf + s.irpf_cents, ss: a.ss + s.employee_ss_cents, employer: a.employer + s.employer_ss_cents, kind: a.kind + s.in_kind_cents }), { gross: 0, net: 0, irpf: 0, ss: 0, employer: 0, kind: 0 });
+function Summary({ slips, items, companies, title, subtitle, mode }: { slips: Slip[]; items: Item[]; companies: Company[]; title: string; subtitle: string; mode: "general" | "temporal" | "company" }) {
+  const totals = slips.reduce((a, s) => ({ gross: a.gross + comparableGross(s), payrollGross: a.payrollGross + s.gross_cents, net: a.net + s.net_cents, irpf: a.irpf + s.irpf_cents, ss: a.ss + s.employee_ss_cents, employer: a.employer + s.employer_ss_cents, kind: a.kind + s.in_kind_cents }), { gross: 0, payrollGross: 0, net: 0, irpf: 0, ss: 0, employer: 0, kind: 0 });
   const taxRate = totals.gross ? (totals.irpf + totals.ss) / totals.gross : 0;
   return <>
     <header className="section-head"><div><p className="eyebrow">ANÁLISIS</p><h2>{title}</h2><p>{subtitle}</p></div><div className="pill">{slips.length} documentos</div></header>
-    <section className="hero-grid"><Metric label="Bruto total" value={totals.gross} tone="accent" detail={slips.length === 1 ? items.filter((i) => i.item_type === "earning") : undefined}/><Metric label="Neto percibido" value={totals.net}/><Metric label="IRPF" value={totals.irpf} tone="warm" detail={slips.length === 1 ? items.filter((i) => i.normalized_category === "irpf") : undefined}/><Metric label="Seguridad Social" value={totals.ss} detail={slips.length === 1 ? items.filter((i) => i.normalized_category === "social_security") : undefined}/></section>
-    <section className="insight-strip"><div><span>Tipo efectivo trabajador</span><strong>{pct.format(taxRate)}</strong></div><div><span>Retribución en especie</span><strong>{money(totals.kind)}</strong></div><div><span>Aportación empresarial SS</span><strong>{money(totals.employer)}</strong></div><div><span>Coste laboral estimado</span><strong>{money(totals.gross + totals.employer)}</strong></div></section>
+    <section className="hero-grid"><Metric label="Bruto total" value={totals.gross} tone="accent" detail={slips.length === 1 ? items.filter((i) => i.item_type === "earning" && i.normalized_category !== "in_kind") : undefined}/><Metric label="Neto percibido" value={totals.net}/><Metric label="IRPF" value={totals.irpf} tone="warm" detail={slips.length === 1 ? items.filter((i) => i.normalized_category === "irpf" && i.item_type === "deduction") : undefined}/><Metric label="Seguridad Social" value={totals.ss} detail={slips.length === 1 ? items.filter((i) => i.normalized_category === "social_security" && i.item_type === "deduction") : undefined}/></section>
+    <section className="insight-strip"><div><span>Tipo efectivo trabajador</span><strong>{pct.format(taxRate)}</strong></div><div><span>Retribución en especie</span><strong>{money(totals.kind)}</strong></div><div><span>Aportación empresarial SS</span><strong>{money(totals.employer)}</strong></div><div><span>Coste laboral estimado</span><strong>{money(totals.payrollGross + totals.employer)}</strong></div></section>
     <BenefitBreakdown items={items} total={totals.kind}/>
-    <section className="viz-grid"><article className="panel"><div className="panel-title"><div><span>Evolución</span><h3>Neto mensual</h3></div></div><LineChart slips={slips}/></article><article className="panel"><div className="panel-title"><div><span>Distribución</span><h3>Destino del bruto</h3></div></div><Donut center={pct.format(taxRate)} entries={[{ label: "Neto", value: totals.net, color: "#2cd3a8" }, { label: "IRPF", value: totals.irpf, color: "#ffb45c" }, { label: "Seguridad Social", value: totals.ss, color: "#6384ff" }, { label: "Especie", value: totals.kind, color: "#c27cff" }]}/></article></section>
-    {slips.length > 1 && <section className="panel table-panel"><div className="panel-title"><div><span>Detalle</span><h3>Nóminas incluidas</h3></div></div><div className="table-scroll"><table><thead><tr><th>Periodo</th><th>Empresa</th><th>Tipo</th><th>Bruto</th><th>IRPF + SS</th><th>Neto</th></tr></thead><tbody>{[...slips].reverse().map((s) => <tr key={s.id}><td>{s.period_label} {s.year}</td><td>{companyName(companies, s.company_code)}</td><td><span className={`tag ${s.document_type}`}>{s.document_type}</span></td><td>{money(s.gross_cents)}</td><td>{money(s.irpf_cents + s.employee_ss_cents)}</td><td><b>{money(s.net_cents)}</b></td></tr>)}</tbody></table></div></section>}
+    <section className="viz-grid">{mode === "general" ? <PayrollSnapshot slip={slips[0]}/> : <article className="panel"><div className="panel-title"><div><span>Evolución</span><h3>Comparativa mensual</h3></div></div><MultiLineChart slips={slips}/></article>}<article className="panel"><div className="panel-title"><div><span>Distribución</span><h3>Bruto − IRPF − SS = Neto</h3></div></div><Donut center={pct.format(taxRate)} entries={[{ label: "Neto", value: totals.net, color: "#2cd3a8" }, { label: "IRPF", value: totals.irpf, color: "#ffb45c" }, { label: "Seguridad Social", value: totals.ss, color: "#6384ff" }]}/></article></section>
+    {mode === "temporal" && <IrpfRateChart slips={slips}/>}
+    {slips.length > 1 && <section className="panel table-panel"><div className="panel-title"><div><span>Detalle</span><h3>Nóminas incluidas</h3></div></div><div className="table-scroll"><table><thead><tr><th>Periodo</th><th>Empresa</th><th>Tipo</th><th>Bruto</th><th>IRPF + SS</th><th>Neto</th></tr></thead><tbody>{[...slips].reverse().map((s) => <tr key={s.id}><td>{s.period_label} {s.year}</td><td>{companyName(companies, s.company_code)}</td><td><span className={`tag ${s.document_type}`}>{s.document_type}</span></td><td>{money(comparableGross(s))}</td><td>{money(s.irpf_cents + s.employee_ss_cents)}</td><td><b>{money(s.net_cents)}</b></td></tr>)}</tbody></table></div></section>}
   </>;
 }
 
@@ -129,9 +190,9 @@ export default function App() {
   async function setReview(id: number, status: Slip["review_status"]) { await request(`/slips/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }); setData((current) => current ? { ...current, slips: current.slips.map((s) => s.id === id ? { ...s, review_status: status } : s) } : current); }
   const pending = data.slips.filter((s) => s.review_status !== "validated");
   return <div className="shell"><aside><div className="brand"><div className="mark">N</div><div><strong>Nóminas</strong><span>Panel salarial</span></div></div><nav>{([["general","Análisis general"],["temporal","Análisis temporal"],["company","Por empresa"],["review",`Validación · ${pending.length}`]] as [View,string][]).map(([id,label]) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{label}</button>)}</nav><div className="aside-foot"><span>2014—{Math.max(...years)}</span><button onClick={async () => { await request("/auth/logout", { method: "POST" }); setAuth(false); }}>Cerrar sesión</button></div></aside><main className="content"><div className="mobile-brand"><div className="mark">N</div><strong>Nóminas</strong></div><div className="mobile-nav">{(["general","temporal","company","review"] as View[]).map((id) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{id === "company" ? "Empresa" : id === "review" ? `Validar (${pending.length})` : id}</button>)}</div>
-  {view === "general" && <><div className="filters"><label>Nómina<select value={selected.id} onChange={(e) => setSlipId(Number(e.target.value))}>{[...data.slips].reverse().map((s) => <option key={s.id} value={s.id}>{s.period_label} {s.year} · {companyName(data.companies, s.company_code)}{s.document_type !== "regular" ? ` · ${s.document_type}` : ""}</option>)}</select></label></div><Summary slips={[selected]} items={selectedItems} companies={data.companies} title={`${selected.period_label} ${selected.year}`} subtitle={`${companyName(data.companies, selected.company_code)} · ${selected.source_filename}`}/></>}
-  {view === "temporal" && <><div className="filters"><label>Año<select value={year ?? ""} onChange={(e) => setYear(Number(e.target.value))}>{years.map((y) => <option key={y}>{y}</option>)}</select></label><label className="check"><input type="checkbox" checked={includeSpecial} onChange={(e) => setIncludeSpecial(e.target.checked)}/> Incluir bonus y finiquitos</label></div><Summary slips={yearSlips} items={yearItems} companies={data.companies} title={String(year)} subtitle="Visión consolidada del año seleccionado"/></>}
-  {view === "company" && <><div className="filters"><label>Empresa<select value={companyCode} onChange={(e) => setCompany(e.target.value)}>{data.companies.map((c) => <option key={c.code} value={c.code}>{c.name}</option>)}</select></label><label>Año<select value={companyYear} onChange={(e) => setCompanyYear(e.target.value)}><option value="all">Todos</option>{years.map((y) => <option key={y}>{y}</option>)}</select></label><label className="check"><input type="checkbox" checked={includeSpecial} onChange={(e) => setIncludeSpecial(e.target.checked)}/> Incluir especiales</label></div><Summary slips={companySlips} items={companyItems} companies={data.companies} title={companyName(data.companies, companyCode)} subtitle={companyYear === "all" ? "Toda la relación laboral" : `Detalle de ${companyYear}`}/></>}
+  {view === "general" && <><div className="filters"><label>Nómina<select value={selected.id} onChange={(e) => setSlipId(Number(e.target.value))}>{[...data.slips].reverse().map((s) => <option key={s.id} value={s.id}>{s.period_label} {s.year} · {companyName(data.companies, s.company_code)}{s.document_type !== "regular" ? ` · ${s.document_type}` : ""}</option>)}</select></label></div><Summary mode="general" slips={[selected]} items={selectedItems} companies={data.companies} title={`${selected.period_label} ${selected.year}`} subtitle={`${companyName(data.companies, selected.company_code)} · ${selected.source_filename}`}/></>}
+  {view === "temporal" && <><div className="filters"><label>Año<select value={year ?? ""} onChange={(e) => setYear(Number(e.target.value))}>{years.map((y) => <option key={y}>{y}</option>)}</select></label><label className="check"><input type="checkbox" checked={includeSpecial} onChange={(e) => setIncludeSpecial(e.target.checked)}/> Incluir bonus y finiquitos</label></div><Summary mode="temporal" slips={yearSlips} items={yearItems} companies={data.companies} title={String(year)} subtitle="Visión consolidada del año seleccionado"/></>}
+  {view === "company" && <><div className="filters"><label>Empresa<select value={companyCode} onChange={(e) => setCompany(e.target.value)}>{data.companies.map((c) => <option key={c.code} value={c.code}>{c.name}</option>)}</select></label><label>Año<select value={companyYear} onChange={(e) => setCompanyYear(e.target.value)}><option value="all">Todos</option>{years.map((y) => <option key={y}>{y}</option>)}</select></label><label className="check"><input type="checkbox" checked={includeSpecial} onChange={(e) => setIncludeSpecial(e.target.checked)}/> Incluir especiales</label></div><Summary mode="company" slips={companySlips} items={companyItems} companies={data.companies} title={companyName(data.companies, companyCode)} subtitle={companyYear === "all" ? "Toda la relación laboral" : `Detalle de ${companyYear}`}/></>}
   {view === "review" && <><header className="section-head"><div><p className="eyebrow">CONTROL DE CALIDAD</p><h2>Validación de importaciones</h2><p>Revisa primero los documentos con menor confianza o formatos especiales.</p></div><div className="pill">{pending.length} pendientes</div></header><section className="review-grid">{pending.length ? pending.map((s) => <article className="review-card" key={s.id}><div><span className={`tag ${s.document_type}`}>{s.document_type}</span><small>{Math.round(s.confidence * 100)}% confianza</small></div><h3>{s.period_label} {s.year} · {companyName(data.companies, s.company_code)}</h3><p>{s.source_filename}</p><dl><div><dt>Bruto</dt><dd>{money(s.gross_cents)}</dd></div><div><dt>Neto</dt><dd>{money(s.net_cents)}</dd></div><div><dt>IRPF</dt><dd>{money(s.irpf_cents)}</dd></div></dl><div className="review-actions"><button onClick={() => { setSlipId(s.id); setView("general"); }}>Abrir análisis</button><button className="approve" onClick={() => setReview(s.id, "validated")}>Validar</button></div></article>) : <div className="all-good"><strong>Todo revisado</strong><p>No quedan importaciones pendientes.</p></div>}</section></>}
   </main></div>;
 }

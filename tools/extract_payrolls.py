@@ -65,12 +65,14 @@ def clean_label(value: str) -> str:
 def classify(label: str) -> tuple[str, str, str | None]:
     low = label.lower()
     in_kind = None
-    if any(k in low for k in ("comida", "restaurante")): in_kind = "food"
+    if "ayuda comida" in low:
+        return "allowance", "earning", None
+    if any(k in low for k in ("comida", "restaurante", "tick rest", "ticket rest")): in_kind = "food"
     elif "coche" in low: in_kind = "car"
-    elif any(k in low for k in ("seguro", "seg. med", "seg med")): in_kind = "insurance"
+    elif any(k in low for k in ("seguro", "seg. med", "seg.med", "seg med")): in_kind = "insurance"
     elif any(k in low for k in ("pensi", "jubil", "seg. jub", "seg.jub")): in_kind = "pension"
     if in_kind: return "in_kind", "earning", in_kind
-    if any(k in low for k in ("irpf", "retenci", "tributaci", "ingreso a cuenta")):
+    if any(k in low for k in ("retenci", "tributaci", "ingreso a cuenta")) or low.strip().startswith("irpf"):
         return "irpf", "deduction", None
     if any(k in low for k in ("conting", "cont. comunes", "trab. cont", "desempleo", "formaci", "mei", "solidaridad", "cotiz", "cuota s.s", "h.extra")):
         return "social_security", "informative" if any(k in low for k in ("empresa", "empr.", "aportaci")) else "deduction", None
