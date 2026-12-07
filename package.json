@@ -1,0 +1,30 @@
+{
+  "name": "nominas",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "dev": "wrangler dev",
+    "deploy": "npm run check && wrangler deploy --config wrangler.jsonc",
+    "db:migrate:remote": "wrangler d1 migrations apply cuentas-y-ahorro --remote --config wrangler.jsonc"
+  },
+  "dependencies": {
+    "@hono/zod-validator": "^0.7.2",
+    "hono": "^4.10.6",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@types/react": "^19.2.5",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.1",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6",
+    "wrangler": "^4.53.0"
+  }
+}
+
