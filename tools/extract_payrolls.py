@@ -65,15 +65,15 @@ def clean_label(value: str) -> str:
 def classify(label: str) -> tuple[str, str, str | None]:
     low = label.lower()
     in_kind = None
-    if any(k in low for k in ("irpf", "retenci", "tributaci", "ingreso a cuenta")):
-        return "irpf", "deduction", None
-    if any(k in low for k in ("conting", "desempleo", "formaci", "mei", "solidaridad", "cotizaci", "cuota s.s", "h.extra")):
-        return "social_security", "informative" if any(k in low for k in ("empresa", "empr.", "aportaci")) else "deduction", None
     if any(k in low for k in ("comida", "restaurante")): in_kind = "food"
     elif "coche" in low: in_kind = "car"
     elif any(k in low for k in ("seguro", "seg. med", "seg med")): in_kind = "insurance"
-    elif any(k in low for k in ("pensi", "jubil")): in_kind = "pension"
+    elif any(k in low for k in ("pensi", "jubil", "seg. jub", "seg.jub")): in_kind = "pension"
     if in_kind: return "in_kind", "earning", in_kind
+    if any(k in low for k in ("irpf", "retenci", "tributaci", "ingreso a cuenta")):
+        return "irpf", "deduction", None
+    if any(k in low for k in ("conting", "cont. comunes", "trab. cont", "desempleo", "formaci", "mei", "solidaridad", "cotiz", "cuota s.s", "h.extra")):
+        return "social_security", "informative" if any(k in low for k in ("empresa", "empr.", "aportaci")) else "deduction", None
     if any(k in low for k in ("reembolso", "dieta", "gastos", "transporte")):
         return "allowance", "earning", None
     if any(k in low for k in ("bonus", "pay for results", "incentivo", "productividad")):
@@ -123,9 +123,13 @@ def parse_pipe_items(lines: list[str]) -> list[LineItem]:
         if len(parts) < 4: continue
         label = clean_label(parts[1] if len(parts) > 1 else "")
         if not label or set(label) <= {"-"}: continue
-        earnings = amounts(parts[-2]) if len(parts) >= 3 else []
-        deductions = amounts(parts[-1]) if len(parts) >= 2 else []
-        value = earnings[-1] if earnings else (deductions[-1] if deductions else 0)
+        # HPE exports six visible columns plus the leading/trailing pipe:
+        # concept, unit price, quantity, earnings and deductions. Benefits in
+        # kind are reported in the quantity column of the informative block.
+        quantity = amounts(parts[3]) if len(parts) > 3 else []
+        earnings = amounts(parts[4]) if len(parts) > 4 else []
+        deductions = amounts(parts[5]) if len(parts) > 5 else []
+        value = earnings[-1] if earnings else (deductions[-1] if deductions else (quantity[-1] if informative and quantity else 0))
         if not value: continue
         category, kind, in_kind = classify(label)
         if deductions and not earnings: kind = "deduction"
@@ -156,6 +160,18 @@ def parse_huawei(lines: list[str]) -> list[LineItem]:
         result.append(LineItem(label, category, kind, abs(vals[-1]), in_kind))
     return result
 
+def parse_hcl_items(page_texts: list[str]) -> list[LineItem]:
+    result: list[LineItem] = []
+    for page_text in page_texts:
+        page_lines = [re.sub(r"\s+", " ", line).strip() for line in page_text.splitlines() if line.strip()]
+        employee_lines: list[str] = []
+        for line in page_lines:
+            if "DETERMINACI" in line.upper():
+                break
+            employee_lines.append(line)
+        result.extend(parse_loose_items(employee_lines))
+    return result
+
 def parse_pdf(path: Path) -> Slip | None:
     match = FILENAME.search(path.stem)
     if not match: return None
@@ -173,13 +189,14 @@ def parse_pdf(path: Path) -> Slip | None:
             slip.review_status = "needs_review"
             return slip
     try:
-        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        page_texts = [page.extract_text() or "" for page in reader.pages]
+        text = "\n".join(page_texts)
     except Exception:
         slip.notes = "PDF cifrado o no extraíble; requiere revisión manual"
         slip.review_status = "needs_review"
         return slip
     lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip()]
-    slip.items = parse_pipe_items(lines) if company == "HPE" else parse_huawei(lines) if company == "HAW" else parse_loose_items(lines)
+    slip.items = parse_pipe_items(lines) if company == "HPE" else parse_huawei(lines) if company == "HAW" else parse_hcl_items(page_texts) if company == "HCL" else parse_loose_items(lines)
     totals = totals_from_summary(lines) or infer_accounting_totals(lines)
     if totals:
         slip.gross_cents, slip.total_deductions_cents = totals
@@ -192,10 +209,11 @@ def parse_pdf(path: Path) -> Slip | None:
         slip.total_deductions_cents = deduction_sum
         slip.net_cents = max(0, earning_sum - deduction_sum)
         slip.confidence += .12
-    slip.in_kind_cents = sum(i.cents for i in slip.items if i.category == "in_kind")
+    slip.in_kind_cents = sum(i.cents for i in slip.items if i.category == "in_kind" and i.item_type != "deduction")
     slip.irpf_cents = sum(i.cents for i in slip.items if i.category == "irpf" and i.item_type == "deduction")
     raw_employee_ss = sum(i.cents for i in slip.items if i.category == "social_security" and i.item_type == "deduction")
-    available_for_ss = max(0, slip.total_deductions_cents - slip.irpf_cents - slip.in_kind_cents)
+    in_kind_deduction = sum(i.cents for i in slip.items if i.item_type == "deduction" and "especie" in i.label.lower())
+    available_for_ss = max(0, slip.total_deductions_cents - slip.irpf_cents - in_kind_deduction)
     slip.employee_ss_cents = min(raw_employee_ss, available_for_ss) if slip.total_deductions_cents else raw_employee_ss
     slip.employer_ss_cents = sum(i.cents for i in slip.items if i.category == "social_security" and i.item_type == "informative")
     slip.cash_earnings_cents = max(0, slip.gross_cents - slip.in_kind_cents)
