@@ -82,7 +82,7 @@ def classify(label: str) -> tuple[str, str, str | None]:
         return "bonus", "earning", None
     if any(k in low for k in ("paga", "prorrata", "diciembre", "julio", "beneficios", "vacaciones")):
         return "extra_pay", "earning", None
-    if any(k in low for k in ("ajuste", "descuento", "anticipo", "dcto")):
+    if any(k in low for k in ("ajuste", "descuento", "deducciones", "anticipo", "dcto")):
         return "adjustment", "deduction", None
     return "salary", "earning", None
 
@@ -94,7 +94,9 @@ def totals_from_summary(lines: list[str]) -> tuple[int, int] | None:
             for candidate in lines[index:index + 4]: found.extend(amounts(candidate))
             if len(found) >= 2:
                 gross, deductions = found[-2], found[-1]
-                if gross > 0 and deductions >= 0 and gross >= deductions: return gross, deductions
+                # Negative payrolls are valid (for example, recovery of a
+                # credit).  The net may therefore be below zero.
+                if gross > 0 and deductions >= 0: return gross, deductions
     return None
 
 def infer_accounting_totals(lines: list[str]) -> tuple[int, int] | None:
@@ -141,7 +143,7 @@ def parse_pipe_items(lines: list[str]) -> list[LineItem]:
 
 def parse_loose_items(lines: list[str]) -> list[LineItem]:
     result: list[LineItem] = []
-    keywords = ("salario", "mejora", "plus", "paga", "prorrata", "incent", "productividad", "reembolso", "dieta", "comida", "coche", "seguro", "jubil", "transporte", "irpf", "retenci", "tributaci", "cotizaci", "conting", "desempleo", "formaci", "ajuste", "descuento")
+    keywords = ("salario", "mejora", "actividad", "plus", "pluses", "complement", "paga", "prorrata", "bonus", "incent", "productividad", "reembolso", "dieta", "comida", "ticket", "coche", "seguro", "seg. med", "seg.med", "pensi", "jubil", "transporte", "irpf", "retenci", "tributaci", "cotizaci", "conting", "desempleo", "formaci", "ajuste", "descuento", "dcto")
     for line in lines:
         vals = amounts(line)
         if not vals or not any(key in line.lower() for key in keywords): continue
@@ -159,7 +161,51 @@ def parse_huawei(lines: list[str]) -> list[LineItem]:
         if not any(k in line.lower() for k in ("salario", "paga", "incent", "interv", "transporte", "ajuste", "retenci", "cotiz", "seguro", "restaurante")): continue
         label = clean_label(MONEY.sub(" ", line))
         category, kind, in_kind = classify(label)
-        result.append(LineItem(label, category, kind, abs(vals[-1]), in_kind))
+        value = vals[-1] if category == "adjustment" else abs(vals[-1])
+        result.append(LineItem(label, category, kind, value, in_kind))
+    return result
+
+def huawei_totals(lines: list[str]) -> tuple[int, int] | None:
+    """Read Huawei's dense totals row and the following net row.
+
+    The generic inference can confuse a contribution base with gross pay.
+    Huawei always ends the totals row with total deductions and prints the
+    net as the first amount on the next line.
+    """
+    for index, line in enumerate(lines[:-1]):
+        row = amounts(line)
+        following = amounts(lines[index + 1])
+        # Zero values without decimals are intentionally ignored by MONEY,
+        # so a seven-column row can yield six parsed amounts.
+        if len(row) < 6 or not following:
+            continue
+        deductions, net = row[-1], following[0]
+        gross = deductions + net
+        if gross > 0 and deductions >= 0 and any(abs(value - gross) <= 3 for value in row[:-1]):
+            return gross, deductions
+    return None
+
+def parse_ofg_items(lines: list[str]) -> list[LineItem]:
+    """Recover deductions whose labels and values are split by OFG's PDF."""
+    result = parse_loose_items(lines)
+    for line in lines:
+        vals = amounts(line)
+        if len(vals) < 3:
+            continue
+        rate_match = re.search(r"(\d{1,2}[,.]\d{1,2})\s*%", line)
+        if rate_match:
+            result.append(LineItem("Retención I.R.P.F.", "irpf", "deduction", abs(vals[-1])))
+            break
+    # Employee SS rows sit between the IRPF row and the printed total of
+    # employee contributions.  Their rates are 4.70%, 1.60% and 0.10%.
+    ss_labels = {"4,70": "Contingencias comunes", "1,60": "Desempleo", "0,10": "Formación profesional"}
+    for line in lines:
+        normalized = line.replace(".", "").replace(" ", "")
+        vals = amounts(line)
+        for rate, label in ss_labels.items():
+            if rate in normalized and len(vals) >= 3:
+                result.append(LineItem(label, "social_security", "deduction", abs(vals[-1])))
+                break
     return result
 
 def parse_hcl_items(page_texts: list[str]) -> list[LineItem]:
@@ -172,6 +218,23 @@ def parse_hcl_items(page_texts: list[str]) -> list[LineItem]:
                 break
             employee_lines.append(line)
         result.extend(parse_loose_items(employee_lines))
+    return result
+
+def parse_avq_items(page_texts: list[str]) -> list[LineItem]:
+    result: list[LineItem] = []
+    for page_text in page_texts:
+        for line in (re.sub(r"\s+", " ", value).strip() for value in page_text.splitlines() if value.strip()):
+            vals = amounts(line)
+            low = line.lower()
+            # Avaloq repeats contribution bases and employer costs on every
+            # page. Employee earnings are marked with * and employee
+            # deductions always include their percentage in parentheses.
+            if not vals or not ("*" in line or (("cotiz" in low or "tributaci" in low) and "(" in line)):
+                continue
+            label = clean_label(MONEY.sub(" ", line))
+            if len(label) < 3: continue
+            category, kind, in_kind = classify(label)
+            result.append(LineItem(label, category, kind, abs(vals[-1]), in_kind))
     return result
 
 def parse_pdf(path: Path) -> Slip | None:
@@ -198,14 +261,30 @@ def parse_pdf(path: Path) -> Slip | None:
         slip.review_status = "needs_review"
         return slip
     lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip()]
-    slip.items = parse_pipe_items(lines) if company == "HPE" else parse_huawei(lines) if company == "HAW" else parse_hcl_items(page_texts) if company == "HCL" else parse_loose_items(lines)
-    totals = totals_from_summary(lines) or infer_accounting_totals(lines)
+    slip.items = parse_pipe_items(lines) if company == "HPE" else parse_huawei(lines) if company == "HAW" else parse_hcl_items(page_texts) if company == "HCL" else parse_avq_items(page_texts) if company == "AVQ" else parse_ofg_items(lines) if company == "OFG" else parse_loose_items(lines)
+    totals = huawei_totals(lines) if company == "HAW" else None
+    totals = totals or totals_from_summary(lines) or infer_accounting_totals(lines)
     if totals:
         slip.gross_cents, slip.total_deductions_cents = totals
         slip.net_cents = slip.gross_cents - slip.total_deductions_cents
         slip.confidence += .28
     earning_sum = sum(i.cents for i in slip.items if i.item_type == "earning")
     deduction_sum = sum(i.cents for i in slip.items if i.item_type == "deduction")
+    if company == "HPE" and totals:
+        # Some HPE bonus slips print AJUSTE NETO in the deduction column but
+        # subtract it from TOTAL DEVENGADO, not from TOTAL DEDUCCIONES.
+        for item in slip.items:
+            if item.category == "adjustment" and item.item_type == "deduction" and abs(earning_sum - item.cents - slip.gross_cents) <= 3 and abs(deduction_sum - item.cents - slip.total_deductions_cents) <= 3:
+                item.item_type = "earning"
+                item.cents = -item.cents
+                earning_sum -= abs(item.cents)
+                deduction_sum -= abs(item.cents)
+    if company == "OFG" and slip.gross_cents > earning_sum:
+        # OFG's template places the base-salary label and its value in
+        # unrelated text blocks. Reconcile only the missing earning after
+        # all explicitly labelled concepts have been recovered.
+        slip.items.append(LineItem("Salario base", "salary", "earning", slip.gross_cents - earning_sum))
+        earning_sum = slip.gross_cents
     if not slip.gross_cents and earning_sum:
         slip.gross_cents = earning_sum
         slip.total_deductions_cents = deduction_sum
@@ -215,7 +294,8 @@ def parse_pdf(path: Path) -> Slip | None:
     slip.irpf_cents = sum(i.cents for i in slip.items if i.category == "irpf" and i.item_type == "deduction")
     raw_employee_ss = sum(i.cents for i in slip.items if i.category == "social_security" and i.item_type == "deduction")
     in_kind_deduction = sum(i.cents for i in slip.items if i.item_type == "deduction" and "especie" in i.label.lower())
-    available_for_ss = max(0, slip.total_deductions_cents - slip.irpf_cents - in_kind_deduction)
+    adjustment_deduction = sum(i.cents for i in slip.items if i.item_type == "deduction" and i.category == "adjustment") if company == "HAW" else 0
+    available_for_ss = max(0, slip.total_deductions_cents - slip.irpf_cents - in_kind_deduction - adjustment_deduction)
     slip.employee_ss_cents = min(raw_employee_ss, available_for_ss) if slip.total_deductions_cents else raw_employee_ss
     slip.employer_ss_cents = sum(i.cents for i in slip.items if i.category == "social_security" and i.item_type == "informative")
     slip.cash_earnings_cents = max(0, slip.gross_cents - slip.in_kind_cents)
