@@ -27,13 +27,13 @@ const conceptLabel = (label: string) => label.replace(/\s+\d[\d.]*,\d+,\d{4}\s*$
 const grossGroups: Record<GroupKey, { label: string; color: string }> = {
   base_salary: { label: "Salario fijo", color: "#071a27" }, seniority: { label: "Antigüedad", color: "#4d6774" },
   extra_pay: { label: "Pagas extra", color: "#6384ff" }, bonus: { label: "Bonus e incentivos", color: "#ff9b45" },
-  overtime: { label: "Horas extra", color: "#ef5d73" }, allowances: { label: "Complementos y dietas", color: "#2cb7a1" },
+  overtime: { label: "Horas Extra", color: "#ef5d73" }, allowances: { label: "Complementos y dietas", color: "#2cb7a1" },
   in_kind: { label: "Retribución en especie", color: "#a85de0" }, other: { label: "Otros", color: "#9aaab0" },
 };
 function inferredGroup(item: Item): GroupKey {
   const label = item.raw_label.toLowerCase();
   if (item.normalized_category === "in_kind") return "in_kind";
-  if (/hora.*extra|extraordinaria/.test(label)) return "overtime";
+  if (item.normalized_category === "overtime" || /horas?\s+extra(?:s|ordinarias)?|^h\.?\s*e\.?(?:\s|$)|interv\.\s*d[ií]as\s+(?:laborables|festivos)\s+huawei/.test(label)) return "overtime";
   if (/bonus|incent|productividad|resultado/.test(label) || item.normalized_category === "bonus") return "bonus";
   if (/antig|trienio|quinquenio/.test(label)) return "seniority";
   if (item.normalized_category === "extra_pay" || /paga|diciembre|julio|beneficios/.test(label)) return "extra_pay";

@@ -72,6 +72,10 @@ def classify(label: str) -> tuple[str, str, str | None]:
     elif any(k in low for k in ("seguro", "seg. med", "seg.med", "seg med")): in_kind = "insurance"
     elif any(k in low for k in ("pensi", "jubil", "seg. jub", "seg.jub")): in_kind = "pension"
     if in_kind: return "in_kind", "earning", in_kind
+    if (re.search(r"\bhoras?\s+extra(?:s|ordinarias)?\b", low)
+            or re.search(r"^h\.?\s*e\.?(?:\s|$)", low)
+            or re.search(r"interv\.\s*d[ií]as\s+(?:laborables|festivos)\s+huawei", low)):
+        return "overtime", "earning", None
     if any(k in low for k in ("retenci", "tributaci", "ingreso a cuenta")) or low.strip().startswith("irpf"):
         return "irpf", "deduction", None
     if any(k in low for k in ("conting", "cont. comunes", "trab. cont", "desempleo", "formaci", "mei", "solidaridad", "cotiz", "cuota s.s", "h.extra")):
