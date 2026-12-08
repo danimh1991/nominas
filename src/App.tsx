@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 
-type View = "general" | "temporal" | "company" | "gross" | "settings" | "review";
+type View = "general" | "temporal" | "company" | "gross" | "import" | "settings" | "review";
 type Company = { code: string; name: string };
 type Slip = {
   id: number; source_key: string; source_filename: string; year: number; month: number | null;
@@ -44,7 +44,8 @@ function inferredGroup(item: Item): GroupKey {
 const groupFor = (item: Item, rules: GroupRule[]) => rules.find((rule) => rule.raw_label === item.raw_label)?.group_key || inferredGroup(item);
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API}${path}`, { credentials: "include", ...init, headers: { "content-type": "application/json", ...init?.headers } });
+  const headers = init?.body instanceof FormData ? init.headers : { "content-type": "application/json", ...init?.headers };
+  const response = await fetch(`${API}${path}`, { credentials: "include", ...init, headers });
   const payload = await response.json() as T & { error?: string };
   if (!response.ok) throw new Error(payload.error || "No se pudo completar la petición");
   return payload;
@@ -243,11 +244,55 @@ function Preferences({ items, groups, onChange }: { items: Item[]; groups: Group
   });
   const unique = [...concepts].map(([label, members]) => ({ label, members }))
     .filter((entry) => entry.label.toLowerCase().includes(search.toLowerCase())).sort((a, b) => a.label.localeCompare(b.label, "es"));
-  return <><header className="section-head"><div><p className="eyebrow">AJUSTES</p><h2>Agrupación de conceptos</h2><p>Decide cómo se agrupa cada concepto en el análisis del bruto.</p></div><div className="pill">{unique.length} conceptos</div></header><div className="preference-search"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar concepto…"/></div><section className="panel preference-list">{unique.map(({ label, members }) => {
+  return <><div className="settings-section-head"><div><h3>Agrupación de conceptos</h3><p>Decide cómo se agrupa cada concepto en el análisis del bruto.</p></div><span className="pill">{unique.length} conceptos</span></div><div className="preference-search"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar concepto…"/></div><section className="panel preference-list">{unique.map(({ label, members }) => {
     const item = members[0];
     const rawLabels = [...new Set(members.map((member) => member.raw_label))];
     return <label key={label}><span><b>{label}</b><small>{rawLabels.length > 1 ? `${rawLabels.length} variantes reagrupadas · ` : ""}Sugerencia automática: {grossGroups[inferredGroup(item)].label}</small></span><select value={groupFor(item, groups)} onChange={(event) => Promise.all(rawLabels.map((rawLabel) => onChange(rawLabel, event.target.value as GroupKey)))}>{(Object.keys(grossGroups) as GroupKey[]).map((key) => <option key={key} value={key}>{grossGroups[key].label}</option>)}</select></label>;
   })}</section></>;
+}
+
+function CompanyRow({ company, onRename }: { company: Company; onRename: (code: string, name: string) => Promise<void> }) {
+  const [name, setName] = useState(company.name);
+  const [saving, setSaving] = useState(false);
+  const changed = name.trim() !== company.name;
+  return <div className="company-row"><code>{company.code}</code><input aria-label={`Nombre de ${company.code}`} value={name} onChange={(event) => setName(event.target.value)}/><button disabled={!changed || name.trim().length < 2 || saving} onClick={async () => { setSaving(true); try { await onRename(company.code, name.trim()); } finally { setSaving(false); } }}>{saving ? "Guardando…" : "Guardar"}</button></div>;
+}
+
+function CompaniesSettings({ companies, onAdd, onRename }: { companies: Company[]; onAdd: (code: string, name: string) => Promise<void>; onRename: (code: string, name: string) => Promise<void> }) {
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setError("");
+    try { await onAdd(code, name); setCode(""); setName(""); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "No se pudo añadir la empresa"); }
+    finally { setBusy(false); }
+  }
+  return <section className="settings-companies"><div className="settings-section-head"><div><h3>Empresas y códigos</h3><p>El código identifica la empresa en el nombre del PDF y no cambia después de crearla.</p></div><span className="pill">{companies.length} empresas</span></div><div className="panel company-list">{companies.map((company) => <CompanyRow key={company.code} company={company} onRename={onRename}/>)}</div><form className="panel company-form" onSubmit={submit}><div><label htmlFor="company-code">Código</label><input id="company-code" value={code} onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))} minLength={2} maxLength={12} placeholder="NUE" required/></div><div><label htmlFor="company-name">Nombre visible</label><input id="company-name" value={name} onChange={(event) => setName(event.target.value)} minLength={2} maxLength={80} placeholder="Nueva empresa" required/></div><button disabled={busy}>{busy ? "Añadiendo…" : "Añadir empresa"}</button>{error && <p className="error">{error}</p>}</form></section>;
+}
+
+function SettingsPage({ data, onGroupChange, onAddCompany, onRenameCompany }: { data: Data; onGroupChange: (label: string, key: GroupKey) => Promise<void>; onAddCompany: (code: string, name: string) => Promise<void>; onRenameCompany: (code: string, name: string) => Promise<void> }) {
+  return <><header className="section-head"><div><p className="eyebrow">AJUSTES</p><h2>Configuración</h2><p>Gestiona empresas y conserva tus reglas de categorización para futuras nóminas.</p></div></header><CompaniesSettings companies={data.companies} onAdd={onAddCompany} onRename={onRenameCompany}/><Preferences items={data.items} groups={data.groups} onChange={onGroupChange}/></>;
+}
+
+type ImportResult = { id: number; review_status: Slip["review_status"]; confidence: number; notes?: string | null; item_count: number };
+
+function ImportPayroll({ onImported, onOpen }: { onImported: (id: number) => Promise<void>; onOpen: () => void }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<ImportResult | null>(null);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!file) return;
+    setBusy(true); setError(""); setResult(null);
+    const body = new FormData(); body.append("file", file);
+    try { const imported = await request<ImportResult>("/import", { method: "POST", body }); await onImported(imported.id); setResult(imported); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "No se pudo importar la nómina"); }
+    finally { setBusy(false); }
+  }
+  return <><header className="section-head"><div><p className="eyebrow">NUEVO DOCUMENTO</p><h2>Importar nómina</h2><p>Adjunta el PDF y se aplicarán las mismas reglas de extracción y categorización del histórico.</p></div></header><section className="panel import-panel"><form onSubmit={submit}><label className="file-picker"><input type="file" accept="application/pdf,.pdf" onChange={(event) => { setFile(event.target.files?.[0] || null); setResult(null); setError(""); }}/><span>{file ? file.name : "Seleccionar PDF"}</span><small>{file ? `${(file.size / 1024 / 1024).toFixed(2)} MB` : "PDF de hasta 10 MB"}</small></label><div className="filename-rule"><strong>Nombre requerido</strong><code>AAAA_MM_COD_RECIBO_NOMINA.pdf</code><p>Ejemplo: <code>2026_12_HCL_RECIBO_NOMINA.pdf</code>. Para bonus usa <code>Bonus</code>; para finiquito, <code>XX</code>.</p></div><button className="primary-action" disabled={!file || busy}>{busy ? "Analizando e importando…" : "Importar nómina"}</button></form>{error && <div className="import-message error-box"><strong>No se ha importado</strong><p>{error}</p></div>}{result && <div className={`import-message ${result.review_status === "needs_review" ? "warning-box" : "success-box"}`}><strong>PDF importado · {Math.round(result.confidence * 100)}% de confianza</strong><p>{result.notes || `${result.item_count} conceptos detectados. La nómina está lista para validación.`}</p><button onClick={onOpen}>Abrir nómina</button></div>}</section></>;
 }
 
 function Summary({ slips, items, companies, title, subtitle, mode }: { slips: Slip[]; items: Item[]; companies: Company[]; title: string; subtitle: string; mode: "general" | "temporal" | "company" }) {
@@ -270,8 +315,8 @@ function Summary({ slips, items, companies, title, subtitle, mode }: { slips: Sl
     <section className="hero-grid"><Metric label="Bruto total" value={totals.gross} tone="accent" detail={metricDetails(grossItems)}/><Metric label="Neto percibido" value={totals.net} detail={asMetricDetails(netDetails)}/><Metric label="IRPF" value={totals.irpf} tone="warm" detail={metricDetails(irpfItems)}/><Metric label="Seguridad Social" value={totals.ss} detail={metricDetails(ssItems)}/></section>
     <section className="insight-strip"><div><span>Tipo efectivo trabajador</span><strong>{pct.format(taxRate)}</strong></div><div><span>Retribución en especie</span><strong>{money(totals.kind)}</strong></div><div><span>Aportación empresarial SS</span><strong>{money(totals.employer)}</strong></div><div><span>Coste laboral estimado</span><strong>{money(totals.payrollGross + totals.employer)}</strong></div></section>
     <BenefitBreakdown items={items} total={totals.kind}/>
-    <section className="viz-grid">{mode === "general" ? <PayrollSnapshot slip={slips[0]}/> : <article className="panel"><div className="panel-title"><div><span>Evolución</span><h3>Comparativa mensual</h3></div></div><MultiLineChart slips={slips}/></article>}<article className="panel"><div className="panel-title"><div><span>Distribución</span><h3>Bruto − IRPF − SS = Neto</h3></div></div><Donut center={pct.format(taxRate)} entries={[{ label: "Neto", value: totals.net, color: "#2cd3a8", details: netDetails }, { label: "IRPF", value: totals.irpf, color: "#ffb45c", details: irpfDetails }, { label: "Seguridad Social", value: totals.ss, color: "#6384ff", details: ssDetails }]}/></article></section>
-    {mode === "temporal" && <IrpfRateChart slips={slips}/>}
+    <section className="viz-grid">{mode === "general" ? <PayrollSnapshot slip={slips[0]}/> : mode === "temporal" ? <IrpfRateChart slips={slips}/> : <article className="panel"><div className="panel-title"><div><span>Evolución</span><h3>Comparativa mensual</h3></div></div><MultiLineChart slips={slips}/></article>}<article className="panel"><div className="panel-title"><div><span>Distribución</span><h3>Bruto − IRPF − SS = Neto</h3></div></div><Donut center={pct.format(taxRate)} entries={[{ label: "Neto", value: totals.net, color: "#2cd3a8", details: netDetails }, { label: "IRPF", value: totals.irpf, color: "#ffb45c", details: irpfDetails }, { label: "Seguridad Social", value: totals.ss, color: "#6384ff", details: ssDetails }]}/></article></section>
+    {mode === "temporal" && <article className="panel annual-comparison"><div className="panel-title"><div><span>Evolución</span><h3>Comparativa mensual</h3></div></div><MultiLineChart slips={slips}/></article>}
     {slips.length > 1 && <section className="panel table-panel"><div className="panel-title"><div><span>Detalle</span><h3>Nóminas incluidas</h3></div></div><div className="table-scroll"><table><thead><tr><th>Periodo</th><th>Empresa</th><th>Tipo</th><th>Bruto</th><th>IRPF + SS</th><th>Neto</th></tr></thead><tbody>{[...slips].reverse().map((s) => <tr key={s.id}><td>{s.period_label} {s.year}</td><td>{companyName(companies, s.company_code)}</td><td><span className={`tag ${s.document_type}`}>{s.document_type}</span></td><td>{money(comparableGross(s))}</td><td>{money(s.irpf_cents + s.employee_ss_cents)}</td><td><b>{money(s.net_cents)}</b></td></tr>)}</tbody></table></div></section>}
   </>;
 }
@@ -297,13 +342,16 @@ export default function App() {
   const companyItems = data.items.filter((item) => companyIds.has(item.payslip_id));
   async function setReview(id: number, status: Slip["review_status"]) { await request(`/slips/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }); setData((current) => current ? { ...current, slips: current.slips.map((s) => s.id === id ? { ...s, review_status: status } : s) } : current); }
   async function setConceptGroup(raw_label: string, group_key: GroupKey) { await request("/preferences/concepts", { method: "PUT", body: JSON.stringify({ raw_label, group_key }) }); setData((current) => current ? { ...current, groups: [...current.groups.filter((rule) => rule.raw_label !== raw_label), { raw_label, group_key }] } : current); }
+  async function addCompany(code: string, name: string) { const company = await request<Company>("/companies", { method: "POST", body: JSON.stringify({ code, name }) }); setData((current) => current ? { ...current, companies: [...current.companies, company] } : current); }
+  async function renameCompany(code: string, name: string) { const company = await request<Company>(`/companies/${encodeURIComponent(code)}`, { method: "PUT", body: JSON.stringify({ name }) }); setData((current) => current ? { ...current, companies: current.companies.map((entry) => entry.code === code ? company : entry) } : current); }
   const pending = data.slips.filter((s) => s.review_status !== "validated");
-  return <div className="shell"><aside><div className="brand"><div className="mark">N</div><div><strong>Nóminas</strong><span>Panel salarial</span></div></div><nav>{([["general","Análisis general"],["temporal","Análisis temporal"],["company","Por empresa"],["gross","Análisis del bruto"],["settings","Ajustes"],["review",`Validación · ${pending.length}`]] as [View,string][]).map(([id,label]) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{label}</button>)}</nav><div className="aside-foot"><span>2014—{Math.max(...years)}</span><button onClick={async () => { await request("/auth/logout", { method: "POST" }); setAuth(false); }}>Cerrar sesión</button></div></aside><main className="content"><div className="mobile-brand"><div className="mark">N</div><strong>Nóminas</strong></div><div className="mobile-nav">{(["general","temporal","company","gross","settings","review"] as View[]).map((id) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{id === "company" ? "Empresa" : id === "gross" ? "Bruto" : id === "settings" ? "Ajustes" : id === "review" ? `Validar (${pending.length})` : id}</button>)}</div>
+  return <div className="shell"><aside><div className="brand"><div className="mark">N</div><div><strong>Nóminas</strong><span>Panel salarial</span></div></div><nav>{([["general","Análisis general"],["temporal","Análisis anual"],["company","Por empresa"],["gross","Análisis del bruto"],["import","Importar nómina"],["settings","Ajustes"],["review",`Validación · ${pending.length}`]] as [View,string][]).map(([id,label]) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{label}</button>)}</nav><div className="aside-foot"><span>2014—{Math.max(...years)}</span><button onClick={async () => { await request("/auth/logout", { method: "POST" }); setAuth(false); }}>Cerrar sesión</button></div></aside><main className="content"><div className="mobile-brand"><div className="mark">N</div><strong>Nóminas</strong></div><div className="mobile-nav">{(["general","temporal","company","gross","import","settings","review"] as View[]).map((id) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{id === "temporal" ? "Anual" : id === "company" ? "Empresa" : id === "gross" ? "Bruto" : id === "import" ? "Importar" : id === "settings" ? "Ajustes" : id === "review" ? `Validar (${pending.length})` : id}</button>)}</div>
   {view === "general" && <><div className="filters"><label>Nómina<select value={selected.id} onChange={(e) => setSlipId(Number(e.target.value))}>{[...data.slips].reverse().map((s) => <option key={s.id} value={s.id}>{s.period_label} {s.year} · {companyName(data.companies, s.company_code)}{s.document_type !== "regular" ? ` · ${s.document_type}` : ""}</option>)}</select></label></div><Summary mode="general" slips={[selected]} items={selectedItems} companies={data.companies} title={`${selected.period_label} ${selected.year}`} subtitle={`${companyName(data.companies, selected.company_code)} · ${selected.source_filename}`}/></>}
   {view === "temporal" && <><div className="filters"><label>Periodo<select value={year ?? ""} onChange={(e) => setYear(e.target.value === "all" ? "all" : Number(e.target.value))}><option value="all">Toda la trayectoria</option>{years.map((y) => <option key={y}>{y}</option>)}</select></label><label className="check"><input type="checkbox" checked={includeSpecial} onChange={(e) => setIncludeSpecial(e.target.checked)}/> Incluir bonus y finiquitos</label></div><Summary mode="temporal" slips={yearSlips} items={yearItems} companies={data.companies} title={year === "all" ? "Toda la trayectoria" : String(year)} subtitle={year === "all" ? "Todo lo cobrado y pagado durante tu vida laboral" : "Visión consolidada del año seleccionado"}/></>}
   {view === "company" && <><div className="filters"><label>Empresa<select value={companyCode} onChange={(e) => setCompany(e.target.value)}>{data.companies.map((c) => <option key={c.code} value={c.code}>{c.name}</option>)}</select></label><label>Año<select value={companyYear} onChange={(e) => setCompanyYear(e.target.value)}><option value="all">Todos</option>{years.map((y) => <option key={y}>{y}</option>)}</select></label><label className="check"><input type="checkbox" checked={includeSpecial} onChange={(e) => setIncludeSpecial(e.target.checked)}/> Incluir especiales</label></div><Summary mode="company" slips={companySlips} items={companyItems} companies={data.companies} title={companyName(data.companies, companyCode)} subtitle={companyYear === "all" ? "Toda la relación laboral" : `Detalle de ${companyYear}`}/></>}
   {view === "gross" && <GrossAnalysis slips={data.slips} items={data.items} companies={data.companies} groups={data.groups}/>}
-  {view === "settings" && <Preferences items={data.items} groups={data.groups} onChange={setConceptGroup}/>}
+  {view === "import" && <ImportPayroll onImported={async (id) => { await load(); setSlipId(id); }} onOpen={() => setView("general")}/>}
+  {view === "settings" && <SettingsPage data={data} onGroupChange={setConceptGroup} onAddCompany={addCompany} onRenameCompany={renameCompany}/>}
   {view === "review" && <><header className="section-head"><div><p className="eyebrow">CONTROL DE CALIDAD</p><h2>Validación de importaciones</h2><p>Revisa primero los documentos con menor confianza o formatos especiales.</p></div><div className="pill">{pending.length} pendientes</div></header><section className="review-grid">{pending.length ? pending.map((s) => <article className="review-card" key={s.id}><div><span className={`tag ${s.document_type}`}>{s.document_type}</span><small>{Math.round(s.confidence * 100)}% confianza</small></div><h3>{s.period_label} {s.year} · {companyName(data.companies, s.company_code)}</h3><p>{s.source_filename}</p><dl><div><dt>Bruto</dt><dd>{money(s.gross_cents)}</dd></div><div><dt>Neto</dt><dd>{money(s.net_cents)}</dd></div><div><dt>IRPF</dt><dd>{money(s.irpf_cents)}</dd></div></dl><div className="review-actions"><button onClick={() => { setSlipId(s.id); setView("general"); }}>Abrir análisis</button><button className="approve" onClick={() => setReview(s.id, "validated")}>Validar</button></div></article>) : <div className="all-good"><strong>Todo revisado</strong><p>No quedan importaciones pendientes.</p></div>}</section></>}
   </main></div>;
 }

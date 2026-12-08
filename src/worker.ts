@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
+import { parsePayrollPdf, readFilename } from "./payroll-import";
 
 type Env = {
   DB: D1Database;
@@ -84,6 +85,69 @@ app.put("/api/preferences/concepts", zValidator("json", z.object({
   await c.env.DB.prepare(`INSERT INTO nominas_concept_groups (raw_label, group_key, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(raw_label) DO UPDATE SET group_key=excluded.group_key, updated_at=CURRENT_TIMESTAMP`).bind(raw_label, group_key).run();
   return c.json({ ok: true });
+});
+
+app.post("/api/companies", zValidator("json", z.object({
+  code: z.string().trim().min(2).max(12).regex(/^[A-Za-z0-9]+$/),
+  name: z.string().trim().min(2).max(80),
+})), async (c) => {
+  const body = c.req.valid("json");
+  const code = body.code.toUpperCase();
+  const result = await c.env.DB.prepare(`INSERT OR IGNORE INTO nominas_companies (code, name, sort_order)
+    VALUES (?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM nominas_companies), 1))`).bind(code, body.name).run();
+  if (!result.meta.changes) return c.json({ error: "Ya existe una empresa con ese código" }, 409);
+  return c.json({ code, name: body.name }, 201);
+});
+
+app.put("/api/companies/:code", zValidator("json", z.object({
+  name: z.string().trim().min(2).max(80),
+})), async (c) => {
+  const code = c.req.param("code").toUpperCase();
+  const { name } = c.req.valid("json");
+  const result = await c.env.DB.prepare(`UPDATE nominas_companies SET name=? WHERE code=?`).bind(name, code).run();
+  if (!result.meta.changes) return c.json({ error: "Empresa no encontrada" }, 404);
+  return c.json({ code, name });
+});
+
+app.post("/api/import", async (c) => {
+  const contentLength = Number(c.req.header("content-length") || 0);
+  if (contentLength > 10 * 1024 * 1024) return c.json({ error: "El PDF supera el límite de 10 MB" }, 413);
+  const form = await c.req.formData();
+  const upload = form.get("file");
+  if (!(upload instanceof File)) return c.json({ error: "Adjunta un archivo PDF" }, 400);
+  if (upload.size > 10 * 1024 * 1024) return c.json({ error: "El PDF supera el límite de 10 MB" }, 413);
+  if (!upload.name.toLowerCase().endsWith(".pdf")) return c.json({ error: "El archivo debe tener extensión .pdf" }, 400);
+  const { companyCode } = readFilename(upload.name);
+  const company = await c.env.DB.prepare(`SELECT code FROM nominas_companies WHERE code=?`).bind(companyCode).first();
+  if (!company) return c.json({ error: `El código ${companyCode} no está dado de alta. Añádelo primero en Ajustes.` }, 422);
+  const slip = await parsePayrollPdf(upload);
+  await c.env.DB.prepare(`INSERT INTO nominas_payslips (
+      source_key, source_filename, year, month, period_label, company_code, document_type,
+      gross_cents, net_cents, irpf_cents, employee_ss_cents, employer_ss_cents,
+      cash_earnings_cents, in_kind_cents, taxable_base_cents, ss_base_cents,
+      total_deductions_cents, confidence, review_status, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source_key) DO UPDATE SET
+      source_filename=excluded.source_filename, year=excluded.year, month=excluded.month,
+      period_label=excluded.period_label, company_code=excluded.company_code, document_type=excluded.document_type,
+      gross_cents=excluded.gross_cents, net_cents=excluded.net_cents, irpf_cents=excluded.irpf_cents,
+      employee_ss_cents=excluded.employee_ss_cents, employer_ss_cents=excluded.employer_ss_cents,
+      cash_earnings_cents=excluded.cash_earnings_cents, in_kind_cents=excluded.in_kind_cents,
+      taxable_base_cents=excluded.taxable_base_cents, ss_base_cents=excluded.ss_base_cents,
+      total_deductions_cents=excluded.total_deductions_cents, confidence=excluded.confidence,
+      review_status=excluded.review_status, notes=excluded.notes, imported_at=CURRENT_TIMESTAMP, reviewed_at=NULL`)
+    .bind(slip.sourceKey, slip.sourceFilename, slip.year, slip.month, slip.periodLabel, slip.companyCode, slip.documentType,
+      slip.grossCents, slip.netCents, slip.irpfCents, slip.employeeSsCents, slip.employerSsCents,
+      slip.cashEarningsCents, slip.inKindCents, slip.taxableBaseCents, slip.ssBaseCents,
+      slip.totalDeductionsCents, slip.confidence, slip.reviewStatus, slip.notes).run();
+  const saved = await c.env.DB.prepare(`SELECT id FROM nominas_payslips WHERE source_key=?`).bind(slip.sourceKey).first<{ id: number }>();
+  if (!saved) throw new Error("No se pudo recuperar la nómina importada");
+  const statements = [c.env.DB.prepare(`DELETE FROM nominas_line_items WHERE payslip_id=?`).bind(saved.id)];
+  statements.push(...slip.items.map((item) => c.env.DB.prepare(`INSERT OR IGNORE INTO nominas_line_items
+    (payslip_id, raw_label, normalized_category, item_type, amount_cents, in_kind_category) VALUES (?, ?, ?, ?, ?, ?)`)
+    .bind(saved.id, item.label, item.category, item.itemType, item.cents, item.inKind)));
+  await c.env.DB.batch(statements);
+  return c.json({ id: saved.id, review_status: slip.reviewStatus, confidence: slip.confidence, notes: slip.notes, item_count: slip.items.length });
 });
 
 app.patch("/api/slips/:id/review", zValidator("json", z.object({ status: z.enum(["validated", "needs_review", "pending"]) })), async (c) => {

@@ -17,6 +17,12 @@ npm run build
 
 ## Importación
 
+La aplicación permite adjuntar un PDF desde **Importar nómina**. El nombre debe seguir
+`AAAA_MM_COD_RECIBO_NOMINA.pdf`; el código se gestiona en **Ajustes → Empresas y códigos**.
+Las empresas nuevas usan el extractor general y su primera nómina queda marcada para revisión.
+
+Para importaciones históricas por lotes:
+
 1. Extraer los PDF fuera del repositorio o bajo `tmp/`.
 2. Ejecutar `python tools/extract_payrolls.py <directorio-pdf> tmp/nominas-import.sql`.
 3. Aplicar las migraciones y después el SQL generado directamente a D1.
