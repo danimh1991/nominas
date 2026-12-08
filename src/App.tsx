@@ -21,6 +21,9 @@ const pct = new Intl.NumberFormat("es-ES", { style: "percent", maximumFractionDi
 const months = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
 const money = (cents: number | null | undefined) => euro.format((Number(cents) || 0) / 100);
 const companyName = (companies: Company[], code: string) => companies.find((item) => item.code === code)?.name ?? code;
+// Some Huawei PDFs append an extraction artefact such as "2.400,001,0000"
+// to the real concept name. It is not part of the label and must not split totals.
+const conceptLabel = (label: string) => label.replace(/\s+\d[\d.]*,\d+,\d{4}\s*$/, "").trim();
 const grossGroups: Record<GroupKey, { label: string; color: string }> = {
   base_salary: { label: "Salario fijo", color: "#071a27" }, seniority: { label: "Antigüedad", color: "#4d6774" },
   extra_pay: { label: "Pagas extra", color: "#6384ff" }, bonus: { label: "Bonus e incentivos", color: "#ff9b45" },
@@ -85,7 +88,10 @@ type ChartDetail = { label: string; value: number };
 
 function groupItems(items: Item[]): ChartDetail[] {
   const grouped = new Map<string, number>();
-  items.forEach((item) => grouped.set(item.raw_label, (grouped.get(item.raw_label) || 0) + item.amount_cents));
+  items.forEach((item) => {
+    const label = conceptLabel(item.raw_label);
+    grouped.set(label, (grouped.get(label) || 0) + item.amount_cents);
+  });
   return [...grouped].map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value);
 }
 
@@ -193,9 +199,10 @@ function BenefitBreakdown({ items, total }: { items: Item[]; total: number }) {
     <div className="benefit-head"><div><span>RETRIBUCIÓN EN ESPECIE</span><h3>Qué forma parte de tu compensación</h3></div><strong>{money(total)}</strong></div>
     <div className="benefit-grid">{groups.map((group) => {
       const value = group.items.reduce((sum, item) => sum + item.amount_cents, 0);
+      const details = groupItems(group.items);
       return <details key={group.key} className={`benefit-card ${group.key}`}>
-        <summary><span>{group.label}</span><strong>{money(value)}</strong><small>{group.items.length} concepto{group.items.length === 1 ? "" : "s"}</small></summary>
-        <div>{group.items.map((item) => <p key={item.id}><span>{item.raw_label}</span><b>{money(item.amount_cents)}</b></p>)}</div>
+        <summary><span>{group.label}</span><strong>{money(value)}</strong><small>{details.length} concepto{details.length === 1 ? "" : "s"}</small></summary>
+        <div>{details.map((detail) => <p key={detail.label}><span>{detail.label}</span><b>{money(detail.value)}</b></p>)}</div>
       </details>;
     })}</div>
   </section>;
@@ -229,25 +236,38 @@ function GrossAnalysis({ slips, items, companies, groups }: { slips: Slip[]; ite
 
 function Preferences({ items, groups, onChange }: { items: Item[]; groups: GroupRule[]; onChange: (label: string, key: GroupKey) => Promise<void> }) {
   const [search, setSearch] = useState("");
-  const unique = [...new Map(items.filter((item) => item.item_type !== "deduction" && (item.item_type === "earning" || item.normalized_category === "in_kind")).map((item) => [item.raw_label, item])).values()]
-    .filter((item) => item.raw_label.toLowerCase().includes(search.toLowerCase())).sort((a, b) => a.raw_label.localeCompare(b.raw_label, "es"));
-  return <><header className="section-head"><div><p className="eyebrow">AJUSTES</p><h2>Agrupación de conceptos</h2><p>Decide cómo se agrupa cada concepto en el análisis del bruto.</p></div><div className="pill">{unique.length} conceptos</div></header><div className="preference-search"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar concepto…"/></div><section className="panel preference-list">{unique.map((item) => <label key={item.raw_label}><span><b>{item.raw_label}</b><small>Sugerencia automática: {grossGroups[inferredGroup(item)].label}</small></span><select value={groupFor(item, groups)} onChange={(event) => onChange(item.raw_label, event.target.value as GroupKey)}>{(Object.keys(grossGroups) as GroupKey[]).map((key) => <option key={key} value={key}>{grossGroups[key].label}</option>)}</select></label>)}</section></>;
+  const concepts = new Map<string, Item[]>();
+  items.filter((item) => item.item_type !== "deduction" && (item.item_type === "earning" || item.normalized_category === "in_kind")).forEach((item) => {
+    const label = conceptLabel(item.raw_label);
+    concepts.set(label, [...(concepts.get(label) || []), item]);
+  });
+  const unique = [...concepts].map(([label, members]) => ({ label, members }))
+    .filter((entry) => entry.label.toLowerCase().includes(search.toLowerCase())).sort((a, b) => a.label.localeCompare(b.label, "es"));
+  return <><header className="section-head"><div><p className="eyebrow">AJUSTES</p><h2>Agrupación de conceptos</h2><p>Decide cómo se agrupa cada concepto en el análisis del bruto.</p></div><div className="pill">{unique.length} conceptos</div></header><div className="preference-search"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar concepto…"/></div><section className="panel preference-list">{unique.map(({ label, members }) => {
+    const item = members[0];
+    const rawLabels = [...new Set(members.map((member) => member.raw_label))];
+    return <label key={label}><span><b>{label}</b><small>{rawLabels.length > 1 ? `${rawLabels.length} variantes reagrupadas · ` : ""}Sugerencia automática: {grossGroups[inferredGroup(item)].label}</small></span><select value={groupFor(item, groups)} onChange={(event) => Promise.all(rawLabels.map((rawLabel) => onChange(rawLabel, event.target.value as GroupKey)))}>{(Object.keys(grossGroups) as GroupKey[]).map((key) => <option key={key} value={key}>{grossGroups[key].label}</option>)}</select></label>;
+  })}</section></>;
 }
 
 function Summary({ slips, items, companies, title, subtitle, mode }: { slips: Slip[]; items: Item[]; companies: Company[]; title: string; subtitle: string; mode: "general" | "temporal" | "company" }) {
   const totals = slips.reduce((a, s) => ({ gross: a.gross + comparableGross(s), payrollGross: a.payrollGross + s.gross_cents, net: a.net + s.net_cents, irpf: a.irpf + s.irpf_cents, ss: a.ss + s.employee_ss_cents, employer: a.employer + s.employer_ss_cents, kind: a.kind + s.in_kind_cents }), { gross: 0, payrollGross: 0, net: 0, irpf: 0, ss: 0, employer: 0, kind: 0 });
   const taxRate = totals.gross ? (totals.irpf + totals.ss) / totals.gross : 0;
-  const grouped = mode === "temporal";
   const grossItems = items.filter((item) => item.item_type === "earning" && item.normalized_category !== "in_kind");
   const irpfItems = items.filter((item) => item.normalized_category === "irpf" && item.item_type === "deduction");
   const ssItems = items.filter((item) => item.normalized_category === "social_security" && item.item_type === "deduction");
-  const metricDetails = (source: Item[]) => grouped ? asMetricDetails(groupItems(source)) : slips.length === 1 ? source.map((item) => ({ key: String(item.id), label: item.raw_label, value: item.amount_cents })) : undefined;
-  const netDetails = [...slips].sort((a, b) => b.year - a.year || Number(b.month) - Number(a.month)).map((slip) => ({ label: `${slip.period_label} ${slip.year}`, value: slip.net_cents }));
+  const metricDetails = (source: Item[]) => asMetricDetails(groupItems(source));
+  const netByPeriod = new Map<string, number>();
+  [...slips].sort((a, b) => b.year - a.year || Number(b.month) - Number(a.month)).forEach((slip) => {
+    const label = `${slip.period_label} ${slip.year}`;
+    netByPeriod.set(label, (netByPeriod.get(label) || 0) + slip.net_cents);
+  });
+  const netDetails = [...netByPeriod].map(([label, value]) => ({ label, value }));
   const irpfDetails = groupItems(irpfItems);
   const ssDetails = groupItems(ssItems);
   return <>
     <header className="section-head"><div><p className="eyebrow">ANÁLISIS</p><h2>{title}</h2><p>{subtitle}</p></div><div className="pill">{slips.length} documentos</div></header>
-    <section className="hero-grid"><Metric label="Bruto total" value={totals.gross} tone="accent" detail={metricDetails(grossItems)}/><Metric label="Neto percibido" value={totals.net}/><Metric label="IRPF" value={totals.irpf} tone="warm" detail={metricDetails(irpfItems)}/><Metric label="Seguridad Social" value={totals.ss} detail={metricDetails(ssItems)}/></section>
+    <section className="hero-grid"><Metric label="Bruto total" value={totals.gross} tone="accent" detail={metricDetails(grossItems)}/><Metric label="Neto percibido" value={totals.net} detail={asMetricDetails(netDetails)}/><Metric label="IRPF" value={totals.irpf} tone="warm" detail={metricDetails(irpfItems)}/><Metric label="Seguridad Social" value={totals.ss} detail={metricDetails(ssItems)}/></section>
     <section className="insight-strip"><div><span>Tipo efectivo trabajador</span><strong>{pct.format(taxRate)}</strong></div><div><span>Retribución en especie</span><strong>{money(totals.kind)}</strong></div><div><span>Aportación empresarial SS</span><strong>{money(totals.employer)}</strong></div><div><span>Coste laboral estimado</span><strong>{money(totals.payrollGross + totals.employer)}</strong></div></section>
     <BenefitBreakdown items={items} total={totals.kind}/>
     <section className="viz-grid">{mode === "general" ? <PayrollSnapshot slip={slips[0]}/> : <article className="panel"><div className="panel-title"><div><span>Evolución</span><h3>Comparativa mensual</h3></div></div><MultiLineChart slips={slips}/></article>}<article className="panel"><div className="panel-title"><div><span>Distribución</span><h3>Bruto − IRPF − SS = Neto</h3></div></div><Donut center={pct.format(taxRate)} entries={[{ label: "Neto", value: totals.net, color: "#2cd3a8", details: netDetails }, { label: "IRPF", value: totals.irpf, color: "#ffb45c", details: irpfDetails }, { label: "Seguridad Social", value: totals.ss, color: "#6384ff", details: ssDetails }]}/></article></section>
